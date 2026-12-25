@@ -1,5 +1,7 @@
 # PharmaFlow AI: Pharmacy Demand Forecast
 
+Live app: https://pharmaflow-ai-lpt2x22bu9xdmlafvf6kxb.streamlit.app/
+
 Forecast daily drug demand per branch and recommend reorder quantities.
 
 ## Data
