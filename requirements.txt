@@ -1,8 +1,4 @@
+streamlit
 pandas
 numpy
 scikit-learn
-sdv
-pulp==2.8.0
-streamlit
-plotly
-joblib

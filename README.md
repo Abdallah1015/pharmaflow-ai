@@ -1,23 +1,32 @@
-# PharmaFlow AI - Demand Forecasting + Inventory Optimizer
+# PharmaFlow AI: Pharmacy Demand Forecast
 
-A pharmacy in Kaduna loses money 2 ways: drugs expire from overstock, and customers leave from understock. This project solves both.
+Forecast daily drug demand per branch and recommend reorder quantities.
 
-## What it does
-- Forecasts demand for 30 days using ML (HistGradientBoosting)
-- Uses Linear Programming (PuLP) to recommend optimal order quantity
-- Minimizes: Holding Cost + Stockout Cost + Ordering Cost
+## Data
+Synthetic seed data, NOT real pharmacy data.
+`data/sales.csv`: 36,500 rows, 20 drugs, 5 branches, 365 days in 2025.
+Generated once by `generate_seed_data.py` with fixed seed 42, with rainy season, weekend, promo, and price effects built in. Committed to GitHub as source of truth.
+
+## Method
+- Features: branch, drug, category, price, promo, weekend, month, lead time, lag 7, lag 14, rolling 7, rolling 28
+- Model: Random Forest, 120 trees, max_depth 14
+- Split: Train Jan-Sep 2025 (24,500 rows), Test Oct-Dec 2025 (9,200 rows). Time split, no leakage.
+- Training loads only `data/sales.csv`. No random generation in training.
 
 ## Results
-- MAE: 2.59 units
-- Synthetic Data: 15,000 rows
-- Example: For forecast 400, stock 100 -> Order 300 units
+- Baseline (7-day rolling average) MAE: 4.36 units/day
+- Model MAE: 3.75 units/day
+- Model RMSE: 4.91
+- Improvement: 14.0% over baseline on unseen test data
 
-## Tech Stack
-Python, Pandas, Scikit-learn, PuLP, Streamlit
+## App
+Select branch and drug, set horizon, stock, and lead time.
+Outputs forecast/day, horizon demand, days of stock left, safety stock, reorder point, and recommended order.
 
-## How to run
+## Run Locally
 pip install -r requirements.txt
-python src/generate_data.py
 python src/train_model.py
-python src/optimize.py
 streamlit run app.py
+
+## Limitations
+Synthetic data, so patterns reflect assumptions in the generator, not a real pharmacy. Next step is retraining on real sales data with the same pipeline.

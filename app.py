@@ -1,84 +1,90 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
+import json
 import pickle
-import os
+import numpy as np
+import pandas as pd
+import streamlit as st
 
-st.set_page_config(page_title="PharmaFlow AI V2", layout="wide")
-st.title("💊 PharmaFlow AI — Demand Forecasting & Inventory Optimization")
-st.caption("Production ML System | Time-Series Forecasting | Live Inventory Optimization")
+st.set_page_config(page_title="PharmaFlow AI", layout="wide")
+st.title("PharmaFlow AI: Pharmacy Demand Forecast")
+st.caption("Synthetic seed data: 36,500 rows, 20 drugs, 5 branches, 2025. Model trained only on data/sales.csv")
+
+@st.cache_data
+def load_data():
+    df = pd.read_csv("data/sales.csv", parse_dates=["date"])
+    return df.sort_values(["branch", "drug", "date"])
 
 @st.cache_resource
 def load_model():
-    if os.path.exists("model.pkl"):
-        with open("model.pkl", "rb") as f:
-            return pickle.load(f)
-    # also check models/ folder
-    if os.path.exists("models/model.pkl"):
-        with open("models/model.pkl", "rb") as f:
-            return pickle.load(f)
-    return None
+    with open("model.pkl", "rb") as f:
+        return pickle.load(f)
 
+df = load_data()
 model = load_model()
+with open("metrics.json") as f:
+    metrics = json.load(f)
 
-if model is None:
-    st.warning("⚠️ model.pkl not found. Run train_model.py first to train with time-based split.")
+# Sidebar
+branch = st.sidebar.selectbox("Branch", sorted(df["branch"].unique()))
+drug = st.sidebar.selectbox("Drug", sorted(df["drug"].unique()))
+horizon = st.sidebar.selectbox("Forecast horizon (days)", [7, 14, 30], index=1)
+promo = st.sidebar.checkbox("Promo planned?", value=False)
+
+sub = df[(df["branch"] == branch) & (df["drug"] == drug)].copy()
+latest = sub.iloc[-1]
+
+current_stock = st.sidebar.number_input("Current stock (units)", min_value=0, value=int(latest["stock_on_hand"]))
+lead_time = st.sidebar.number_input("Lead time (days)", min_value=1, max_value=14, value=int(latest["lead_time_days"]))
+
+# Build features from latest history
+sales = sub["units_sold"]
+features = pd.DataFrame([{
+    "branch": branch,
+    "drug": drug,
+    "category": latest["category"],
+    "unit_price": latest["unit_price"],
+    "promo": int(promo),
+    "is_weekend": 0,
+    "month": int(latest["month"]),
+    "lead_time_days": int(lead_time),
+    "lag_7": sales.iloc[-7],
+    "lag_14": sales.iloc[-14],
+    "rolling_7": sales.iloc[-7:].mean(),
+    "rolling_28": sales.iloc[-28:].mean(),
+}])
+
+daily_forecast = float(max(model.predict(features)[0], 0))
+horizon_demand = daily_forecast * horizon
+safety_stock = 1.65 * metrics["model_rmse"] * np.sqrt(lead_time)
+reorder_point = daily_forecast * lead_time + safety_stock
+order_qty = int(max(np.ceil(horizon_demand + safety_stock - current_stock), 0))
+days_cover = current_stock / daily_forecast if daily_forecast > 0 else 0
+
+if days_cover <= lead_time:
+    status = "🔴 Urgent: order now"
+elif days_cover <= horizon:
+    status = "🟡 Watch: order soon"
 else:
-    st.success("✅ Live Trained Model Loaded: RandomForest (trained on past data only)")
+    status = "🟢 OK: stock covers horizon"
 
-st.sidebar.header("📥 Pharmacy Inputs")
-drug = st.sidebar.selectbox("Drug", ["Paracetamol", "Amoxicillin", "Vitamin C", "Ibuprofen", "Artemether"])
-month = st.sidebar.slider("Month (1-12)", 1, 12, 12)
-price = st.sidebar.number_input("Price per unit (₦)", 100, 10000, 500)
-promo = st.sidebar.selectbox("Promotion Running?", [0, 1], format_func=lambda x: "Yes" if x==1 else "No")
-prev_month_sales = st.sidebar.number_input("Last Month Sales (units) - PAST ONLY", 0, 2000, 120)
-sales_2_months_ago = st.sidebar.number_input("Sales 2 Months Ago (units) - PAST ONLY", 0, 2000, 110)
-current_stock = st.sidebar.number_input("Current Stock (units)", 0, 2000, 40)
-max_storage = st.sidebar.number_input("Max Storage Capacity", 100, 2000, 400)
-lead_time_days = st.sidebar.number_input("Lead Time (days)", 1, 30, 7)
-holding_cost = st.sidebar.number_input("Holding Cost per unit (₦)", 10, 500, 50)
-stockout_cost = st.sidebar.number_input("Stockout Cost per unit (₦)", 100, 2000, 800)
+# KPIs
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Forecast / day", f"{daily_forecast:.1f} units")
+c2.metric(f"Demand next {horizon} days", f"{horizon_demand:.0f} units")
+c3.metric("Days of stock left", f"{days_cover:.1f} days")
+c4.metric("Recommended order", f"{order_qty} units")
 
-col1, col2 = st.columns(2)
+st.subheader(status)
+st.write(f"Reorder point: **{reorder_point:.0f} units** | Safety stock: **{safety_stock:.0f} units** | Current stock: **{current_stock} units**")
 
-with col1:
-    st.subheader("📈 1. Demand Forecast (ML Model)")
-    if st.button("Predict Demand"):
-        X = pd.DataFrame([[month, price, promo, prev_month_sales, sales_2_months_ago]],
-                         columns=["month", "price", "promo", "prev_month_sales", "sales_2_months_ago"])
-        if model is not None:
-            forecast = int(round(float(model.predict(X)[0])))
-        else:
-            forecast = int(round(0.7*prev_month_sales + 0.3*sales_2_months_ago + (10 if promo==1 else 0)))
-        st.session_state["forecast"] = forecast
-        st.metric("Forecasted Demand (Next Month)", f"{forecast} units")
-        st.info(f"Model used past sales only: 0.7*{prev_month_sales} + 0.3*{sales_2_months_ago} + promo effect. No future leakage.")
+# Chart
+st.subheader(f"Sales history: {drug} at {branch} (last 90 days)")
+chart = sub.tail(90).set_index("date")["units_sold"]
+st.line_chart(chart)
 
-with col2:
-    st.subheader("📦 2. Inventory Optimization Engine")
-    if "forecast" in st.session_state:
-        forecast = st.session_state["forecast"]
-        daily_demand = forecast / 30
-        safety_stock = int(round(daily_demand * lead_time_days * 0.5))
-        need = forecast + safety_stock - current_stock
-        order = max(0, min(need, max_storage - current_stock))
-        st.metric("Safety Stock", f"{safety_stock} units")
-        st.metric("Recommended Order", f"{order} units", delta=f"Need = {forecast} + {safety_stock} - {current_stock} = {need}")
-        st.code(f"need = forecast + safety_stock - stock\nneed = {forecast} + {safety_stock} - {current_stock} = {need}\norder = max(0, min(need, max_storage - stock))\norder = max(0, min({need}, {max_storage - current_stock})) = {order}")
-
-        st.subheader("💰 3. Honest Savings Calculation")
-        st.caption("We do NOT claim fake savings. Formula shown below:")
-        naive_order = max(0, prev_month_sales - current_stock)
-        waste_avoided = max(0, naive_order - order)
-        savings = waste_avoided * holding_cost
-        st.write(f"Naive Order (no model): {naive_order} units")
-        st.write(f"Model Order: {order} units")
-        st.write(f"Over-order Avoided: {waste_avoided} units x ₦{holding_cost} holding cost = **₦{savings:,}**")
-        st.write(f"Assumption: Savings = over-order avoided × holding cost only. Stockout cost avoided not counted to avoid overstating.")
-        if savings == 0:
-            st.info("No savings this scenario — model agrees with naive method. That's honest.")
-    else:
-        st.info("Click Predict Demand first.")
-
-st.markdown("---")
-st.markdown("**System:** RandomForest trained on time-series split (80% past / 20% future). Features use past sales only. Order logic: need = forecast + safety stock - current stock, capped by storage capacity.")
+# Model performance
+st.subheader("Model performance (test: Oct-Dec 2025, unseen)")
+m1, m2, m3 = st.columns(3)
+m1.metric("Baseline MAE", metrics["baseline_mae"])
+m2.metric("Model MAE", metrics["model_mae"])
+m3.metric("Improvement", f"{metrics['improvement_pct']}%")
+st.caption(metrics["data_source"] + " | " + metrics["split"])

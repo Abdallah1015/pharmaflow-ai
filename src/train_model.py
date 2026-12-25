@@ -1,51 +1,77 @@
-import pandas as pd
-import numpy as np
+import json
 import pickle
-import os
+import numpy as np
+import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import mean_absolute_error
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
 
-print("Training PharmaFlow V2 - Time-Based Split, No Leakage...")
+# 1. Load ONLY the committed seed data. No random generation here.
+df = pd.read_csv("data/sales.csv", parse_dates=["date"])
+df = df.sort_values(["branch", "drug", "date"])
 
-# Time-ordered seed data - sorted by date, past only
-np.random.seed(42)
-dates = pd.date_range("2024-01-01", periods=24, freq="ME")
-data = []
-for i, d in enumerate(dates):
-    for drug in ["Paracetamol", "Amoxicillin"]:
-        prev = 100 + i*2 + np.random.randint(-10, 10)
-        prev2 = 90 + i*2 + np.random.randint(-10, 10)
-        promo = 1 if i % 4 == 0 else 0
-        sales = 100 + i*2 + (15 if promo==1 else 0) + np.random.randint(-5, 15)
-        data.append([d, d.month, 500, promo, prev, prev2, sales])
+# 2. Lag features per branch + drug
+g = df.groupby(["branch", "drug"])["units_sold"]
+df["lag_7"] = g.shift(7)
+df["lag_14"] = g.shift(14)
+df["rolling_7"] = g.transform(lambda x: x.shift(1).rolling(7).mean())
+df["rolling_28"] = g.transform(lambda x: x.shift(1).rolling(28).mean())
+df = df.dropna().reset_index(drop=True)
 
-df = pd.DataFrame(data, columns=["date","month","price","promo","prev_month_sales","sales_2_months_ago","sales"])
-df = df.sort_values("date")  # TIME ORDER - CRITICAL
+# 3. Time split: train Jan-Sep, test Oct-Dec. Never random split.
+train = df[df["date"] < "2025-10-01"]
+test = df[df["date"] >= "2025-10-01"]
+print("Train:", train.shape, "Test:", test.shape)
 
-# TIME-BASED SPLIT - NOT RANDOM
-split_date = df["date"].quantile(0.8)
-train = df[df["date"] <= split_date]
-test = df[df["date"] > split_date]
+features = ["branch", "drug", "category", "unit_price", "promo",
+            "is_weekend", "month", "lead_time_days",
+            "lag_7", "lag_14", "rolling_7", "rolling_28"]
+X_train, y_train = train[features], train["units_sold"]
+X_test, y_test = test[features], test["units_sold"]
 
-features = ["month","price","promo","prev_month_sales","sales_2_months_ago"]
-X_train = train[features]
-y_train = train["sales"]
-X_test = test[features]
-y_test = test["sales"]
+# 4. Baseline: predict rolling_7 average
+baseline_pred = test["rolling_7"]
+baseline_mae = mean_absolute_error(y_test, baseline_pred)
 
-model = RandomForestRegressor(n_estimators=100, random_state=42)
+# 5. Model
+preprocess = ColumnTransformer([
+    ("cat", OneHotEncoder(handle_unknown="ignore"), ["branch", "drug", "category"])
+], remainder="passthrough")
+
+model = Pipeline([
+    ("prep", preprocess),
+    ("reg", RandomForestRegressor(n_estimators=120, max_depth=14, min_samples_leaf=5, random_state=42, n_jobs=-1))
+])
+
 model.fit(X_train, y_train)
+pred = np.maximum(model.predict(X_test), 0)
 
-mae = mean_absolute_error(y_test, model.predict(X_test))
-print(f"Train: {len(train)} rows up to {split_date.date()}")
-print(f"Test: {len(test)} rows after {split_date.date()}")
-print(f"MAE (Time Split): {mae:.2f}")
+mae = mean_absolute_error(y_test, pred)
+rmse = np.sqrt(mean_squared_error(y_test, pred))
+improvement = (baseline_mae - mae) / baseline_mae * 100
 
-# Save to BOTH places so app.py can find it
-with open("model.pkl","wb") as f:
+print(f"Baseline MAE: {baseline_mae:.2f}")
+print(f"Model MAE:    {mae:.2f}")
+print(f"Model RMSE:   {rmse:.2f}")
+print(f"Improvement:  {improvement:.1f}%")
+
+# 6. Save model + metrics
+with open("model.pkl", "wb") as f:
     pickle.dump(model, f)
-os.makedirs("models", exist_ok=True)
-with open("models/model.pkl","wb") as f:
-    pickle.dump(model, f)
 
-print("Saved model.pkl + models/model.pkl ✅")
+metrics = {
+    "train_rows": int(len(train)),
+    "test_rows": int(len(test)),
+    "baseline_mae": round(float(baseline_mae), 2),
+    "model_mae": round(float(mae), 2),
+    "model_rmse": round(float(rmse), 2),
+    "improvement_pct": round(float(improvement), 1),
+    "data_source": "data/sales.csv (synthetic seed data, 36500 rows, seed=42)",
+    "split": "Train 2025-01-01 to 2025-09-30, Test 2025-10-01 to 2025-12-31"
+}
+with open("metrics.json", "w") as f:
+    json.dump(metrics, f, indent=2)
+
+print(metrics)
